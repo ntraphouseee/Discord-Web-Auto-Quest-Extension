@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Discord Web Auto Quest Extension",
-  "version": "1.2.6",
+  "version": "1.3.0",
   "description": "Automatically complete Discord quests in the browser without any manual work",
   "icons": {
     "16": "assets/icon.png",
@@ -13,9 +13,7 @@
     "scripting",
     "activeTab"
   ],
-  "host_permissions": [
-    "https://*.discord.com/*"
-  ],
+  "host_permissions": ["https://*.discord.com/*"],
   "background": {
     "service_worker": "background.js"
   },
