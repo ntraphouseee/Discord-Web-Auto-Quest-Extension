@@ -2,7 +2,8 @@
   "use strict";
 
   const LOG_PREFIX = "[Discord Auto Quest]";
-  const MAX_CONCURRENCY = 3; // run up to N quests in parallel instead of 1-by-1 or "all at once"
+  const DEFAULT_CONCURRENCY = 6; // run up to N quests in parallel per queue unless the UI overrides it
+  const WORKER_STAGGER_MS = 350; // tiny gap between launching workers so we don't burst-fire requests
   const MAX_RETRY_ATTEMPTS = 5; // exponential backoff attempts for 429 / transient errors
   const MAX_STALL_HEARTBEATS = 5; // consecutive no-progress heartbeats before we give up on a quest
   const MAX_ERROR_RETRIES = 5; // consecutive hard failures before we skip a quest entirely
@@ -380,7 +381,7 @@
       const isEnrolled = !!quest.userStatus?.enrolledAt;
       const taskConfig = quest.config.taskConfig ?? quest.config.taskConfigV2;
       const hasSupportedTask = SUPPORTED_TASKS.some(
-        (type) => taskConfig.tasks[type] !== null,
+        (type) => taskConfig?.tasks?.[type] != null,
       );
 
       return isEnrolled && !isCompleted && !isExpired && hasSupportedTask;
@@ -390,10 +391,10 @@
   function initializeQuestState(quest) {
     const taskConfig = quest.config.taskConfig ?? quest.config.taskConfigV2;
     const taskType = SUPPORTED_TASKS.find(
-      (type) => taskConfig.tasks[type] != null,
+      (type) => taskConfig?.tasks?.[type] != null,
     );
 
-    const taskData = taskConfig.tasks[taskType];
+    const taskData = taskType ? taskConfig?.tasks?.[taskType] : undefined;
     const secondsNeeded = taskData?.target ?? 0;
     const currentProgress =
       quest.userStatus?.progress?.[taskType]?.value ??
@@ -679,7 +680,7 @@
         continue;
       }
 
-      const isVideo = questState.taskType.startsWith("WATCH_VIDEO");
+      const isVideo = (questState.taskType ?? "").startsWith("WATCH_VIDEO");
 
       if (isVideo) {
         await processVideoStep(questState, stores.api);
@@ -695,8 +696,18 @@
 
   async function runQuestQueue(questStates, stores, controller, concurrency) {
     const queue = questStates.filter((s) => !s.completed);
-    let cursor = 0;
+    if (queue.length === 0) return;
 
+    // A non-finite/zero/negative concurrency (the "All" UI option) means
+    // "don't cap it" - just run every queued quest at once.
+    const effectiveConcurrency =
+      Number.isFinite(concurrency) && concurrency > 0
+        ? concurrency
+        : queue.length;
+    const workerCount = Math.min(effectiveConcurrency, queue.length);
+    if (workerCount <= 0) return;
+
+    let cursor = 0;
     async function worker() {
       while (true) {
         if (controller.stopped) return;
@@ -706,11 +717,57 @@
       }
     }
 
-    const workerCount = Math.min(concurrency, queue.length);
-    if (workerCount <= 0) return;
-
-    const workers = Array.from({ length: workerCount }, () => worker());
+    const workers = [];
+    for (let i = 0; i < workerCount; i++) {
+      if (controller.stopped) break;
+      // A small stagger (not a batching delay) so we don't fire every
+      // worker's first request in the exact same millisecond - Discord's
+      // own 429 retry_after backoff (handled in apiPostWithRetry) still
+      // covers us if we ever do get rate limited.
+      if (i > 0) await delay(WORKER_STAGGER_MS + Math.random() * 150);
+      workers.push(worker());
+    }
     await Promise.allSettled(workers);
+  }
+
+  // Keeps long-running PLAY_ON_DESKTOP/STREAM_ON_DESKTOP/PLAY_ACTIVITY
+  // quests (which can take up to 900s to verify) from ever blocking quick
+  // WATCH_VIDEO(_ON_MOBILE) quests - each task family gets its own
+  // independent worker pool instead of sharing one queue/cursor, so a
+  // handful of long game quests can no longer starve video quests that
+  // would otherwise finish in a fraction of the time.
+  async function runQuestQueues(questStates, stores, controller, concurrency) {
+    const videoStates = questStates.filter((s) =>
+      (s.taskType ?? "").startsWith("WATCH_VIDEO"),
+    );
+    const otherStates = questStates.filter(
+      (s) => s.taskType && !s.taskType.startsWith("WATCH_VIDEO"),
+    );
+
+    await Promise.allSettled([
+      runQuestQueue(videoStates, stores, controller, concurrency),
+      runQuestQueue(otherStates, stores, controller, concurrency),
+    ]);
+  }
+
+  // Reads the concurrency the UI asked for (set on window.__QUEST_CONCURRENCY
+  // right before this script is injected - see background.js), falling back
+  // to DEFAULT_CONCURRENCY if it's missing/invalid. "all"/"ALL" (or any
+  // non-finite/non-positive value) means "no cap".
+  function resolveConcurrency() {
+    if (!("__QUEST_CONCURRENCY" in window)) return DEFAULT_CONCURRENCY;
+
+    const raw = window.__QUEST_CONCURRENCY;
+    try {
+      delete window.__QUEST_CONCURRENCY;
+    } catch (e) {
+      /* noop */
+    }
+
+    if (typeof raw === "string" && raw.toLowerCase() === "all") return Infinity;
+
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CONCURRENCY;
   }
 
   // ---------------------------------------------------------------------
@@ -746,9 +803,35 @@
         return;
       }
 
-      const questStates = activeQuests.map((quest) =>
+      const initializedStates = activeQuests.map((quest) =>
         initializeQuestState(quest),
       );
+
+      // Defense in depth: a malformed/unrecognized taskConfig shape could
+      // still slip through getActiveQuests' hasSupportedTask filter (e.g. a
+      // brand-new quest type Discord ships before we add support for it).
+      // Never let one bad quest crash runQuestQueues() for everyone else -
+      // just skip it with a warning and keep going.
+      const questStates = initializedStates.filter((s) => {
+        if (s.taskType) return true;
+        log(
+          "warn",
+          s.questName ?? "Unknown quest",
+          "Skipped - unrecognized/missing task type on this quest.",
+        );
+        notifyUI(s.quest, 0, s.secondsNeeded, false, QuestStatus.SKIPPED);
+        return false;
+      });
+
+      if (questStates.length === 0) {
+        log(
+          "info",
+          "System",
+          "No quests with a supported task type were found!",
+        );
+        finishRun("completed");
+        return;
+      }
 
       sendUpdate(
         "QUEST_LIST",
@@ -762,17 +845,15 @@
         })),
       );
 
+      const concurrency = resolveConcurrency();
       log(
         "info",
         "System",
-        `Running ${questStates.length} quest(s) with up to ${MAX_CONCURRENCY} in parallel.`,
+        `Running ${questStates.length} quest(s) with up to ${
+          concurrency === Infinity ? "unlimited" : concurrency
+        } in parallel per queue (video quests run in their own pool alongside game/stream quests).`,
       );
-      await runQuestQueue(
-        questStates,
-        stores,
-        state.controller,
-        MAX_CONCURRENCY,
-      );
+      await runQuestQueues(questStates, stores, state.controller, concurrency);
 
       if (state.controller?.stopped) {
         log("info", "System", "Run stopped by user.");

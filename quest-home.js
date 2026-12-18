@@ -6,6 +6,10 @@
   let runState = "idle"; // idle | starting | running | paused | stopped
   const questStateCache = new Map();
 
+  const DEFAULT_CONCURRENCY = 6; // keep in sync with quest-code.js's DEFAULT_CONCURRENCY
+  const CONCURRENCY_OPTIONS = ["3", "5", "6", "8", "all"];
+  let selectedConcurrency = DEFAULT_CONCURRENCY;
+
   let elements = null; // populated once the button exists
 
   const STATUS_META = {
@@ -113,6 +117,29 @@
       font-size: 12px;
       white-space: nowrap;
     `,
+    concurrencyRow: `
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #333;
+    `,
+    concurrencyLabel: `
+      font-size: 12px;
+      color: #ccc;
+      white-space: nowrap;
+    `,
+    concurrencySelect: `
+      background: #1a1a1a;
+      color: #eee;
+      border: 1px solid #333;
+      border-radius: 4px;
+      font-size: 12px;
+      padding: 3px 6px;
+      cursor: pointer;
+    `,
   };
 
   function timestamp() {
@@ -143,6 +170,42 @@
         void chrome.runtime.lastError;
       },
     );
+  }
+
+  // -----------------------------------------------------------------
+  // Concurrency setting (how many quests run in parallel, per queue)
+  // -----------------------------------------------------------------
+  function loadConcurrencySetting(callback) {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.storage ||
+      !chrome.storage.local
+    ) {
+      if (callback) callback();
+      return;
+    }
+
+    chrome.storage.local.get(["questConcurrency"], (result) => {
+      const saved = result && result.questConcurrency;
+      if (saved !== undefined && saved !== null && saved !== "") {
+        selectedConcurrency = saved;
+      }
+      if (callback) callback();
+    });
+  }
+
+  function setSelectedConcurrency(rawValue) {
+    selectedConcurrency = rawValue === "all" ? "all" : Number(rawValue);
+
+    if (
+      typeof chrome !== "undefined" &&
+      chrome.storage &&
+      chrome.storage.local
+    ) {
+      chrome.storage.local.set({ questConcurrency: selectedConcurrency });
+    }
+
+    uiLog(`Parallel quest limit set to ${selectedConcurrency}.`);
   }
 
   function createQuestButton() {
@@ -254,29 +317,32 @@
     applyRunStateToUI();
     uiLog("Start All clicked.");
 
-    chrome.runtime.sendMessage({ action: "executeQuestCode" }, (response) => {
-      if (chrome.runtime.lastError) {
-        console.error("Discord Auto Quest Error:", chrome.runtime.lastError);
-        runState = "idle";
-        applyRunStateToUI();
-        flashMessage("Error", "black", true);
-        return;
-      }
+    chrome.runtime.sendMessage(
+      { action: "executeQuestCode", concurrency: selectedConcurrency },
+      (response) => {
+        if (chrome.runtime.lastError) {
+          console.error("Discord Auto Quest Error:", chrome.runtime.lastError);
+          runState = "idle";
+          applyRunStateToUI();
+          flashMessage("Error", "black", true);
+          return;
+        }
 
-      if (response && response.success) {
-        runState = "running";
-        applyRunStateToUI();
-        notifyBackgroundRunState("running");
-      } else if (response && response.alreadyRunning) {
-        uiLog("Background reports a run is already active for this tab.");
-        runState = "running";
-        applyRunStateToUI();
-      } else {
-        runState = "idle";
-        applyRunStateToUI();
-        flashMessage("Error", "black", true);
-      }
-    });
+        if (response && response.success) {
+          runState = "running";
+          applyRunStateToUI();
+          notifyBackgroundRunState("running");
+        } else if (response && response.alreadyRunning) {
+          uiLog("Background reports a run is already active for this tab.");
+          runState = "running";
+          applyRunStateToUI();
+        } else {
+          runState = "idle";
+          applyRunStateToUI();
+          flashMessage("Error", "black", true);
+        }
+      },
+    );
   }
 
   function handlePauseResumeClick() {
@@ -359,6 +425,16 @@
         button.style.color = "black";
         break;
     }
+
+    const concurrencySelect = document.getElementById(
+      "DiscordQuestConcurrencySelect",
+    );
+    if (concurrencySelect) {
+      concurrencySelect.disabled =
+        runState === "running" ||
+        runState === "starting" ||
+        runState === "paused";
+    }
   }
 
   // -----------------------------------------------------------------
@@ -370,6 +446,42 @@
     const panel = document.createElement("div");
     panel.id = "DiscordQuestPanel";
     panel.style.cssText = STYLES.panel;
+
+    const concurrencyRow = document.createElement("div");
+    concurrencyRow.style.cssText = STYLES.concurrencyRow;
+
+    const concurrencyLabel = document.createElement("label");
+    concurrencyLabel.textContent = "Parallel quests";
+    concurrencyLabel.setAttribute("for", "DiscordQuestConcurrencySelect");
+    concurrencyLabel.style.cssText = STYLES.concurrencyLabel;
+
+    const concurrencySelect = document.createElement("select");
+    concurrencySelect.id = "DiscordQuestConcurrencySelect";
+    concurrencySelect.style.cssText = STYLES.concurrencySelect;
+    concurrencySelect.setAttribute(
+      "aria-label",
+      "Maximum number of quests to run in parallel",
+    );
+    CONCURRENCY_OPTIONS.forEach((value) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = value === "all" ? "All" : value;
+      concurrencySelect.appendChild(option);
+    });
+    concurrencySelect.value = String(selectedConcurrency);
+    concurrencySelect.disabled =
+      runState === "running" ||
+      runState === "starting" ||
+      runState === "paused";
+    concurrencySelect.addEventListener("click", (e) => e.stopPropagation());
+    concurrencySelect.addEventListener("change", (e) => {
+      e.stopPropagation();
+      setSelectedConcurrency(concurrencySelect.value);
+    });
+
+    concurrencyRow.appendChild(concurrencyLabel);
+    concurrencyRow.appendChild(concurrencySelect);
+    panel.appendChild(concurrencyRow);
 
     const questListContainer = document.createElement("div");
     questListContainer.id = "DiscordQuestList";
@@ -495,7 +607,9 @@
   }
 
   function init() {
-    createQuestButton();
+    loadConcurrencySetting(() => {
+      createQuestButton();
+    });
 
     let lastUrl = window.location.href;
     new MutationObserver(() => {

@@ -11,7 +11,8 @@
   "permissions": [
     "declarativeNetRequestWithHostAccess",
     "scripting",
-    "activeTab"
+    "activeTab",
+    "storage"
   ],
   "host_permissions": ["https://*.discord.com/*"],
   "background": {

@@ -44,7 +44,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
       executingTabs.add(tabId);
 
-      injectQuestCode(tabId)
+      injectQuestCode(tabId, request.concurrency)
         .then(() => sendResponse({ success: true }))
         .catch((error) => {
           executingTabs.delete(tabId);
@@ -79,15 +79,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-async function injectQuestCode(tabId) {
+async function injectQuestCode(tabId, concurrency) {
   const manifest = chrome.runtime.getManifest();
 
   await chrome.scripting.executeScript({
     target: { tabId },
-    func: (version) => {
+    func: (version, concurrency) => {
       window.__QUEST_VERSION = version;
+      // Read by quest-code.js's resolveConcurrency() - a number caps
+      // parallel quests (per queue), "all" means uncapped.
+      window.__QUEST_CONCURRENCY = concurrency;
     },
-    args: [manifest.version],
+    args: [manifest.version, concurrency ?? null],
     world: "MAIN",
   });
 
