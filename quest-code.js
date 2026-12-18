@@ -9,6 +9,14 @@
   const MAX_ERROR_RETRIES = 5; // consecutive hard failures before we skip a quest entirely
   const VIDEO_STEP_DELAY = 1000;
   const HEARTBEAT_STEP_DELAY = 20000;
+  // Floor/ceiling for 429 backoff. Discord's own `retry_after` is frequently
+  // as low as ~300ms, which (if honored literally) makes every worker
+  // re-fire in lockstep and cascade straight back into another 429 - so we
+  // always wait at least this long regardless of what the server asked for,
+  // growing exponentially with each attempt, capped so a bad run of retries
+  // can't stall a quest for minutes.
+  const RATE_LIMIT_MIN_BACKOFF_MS = 1500;
+  const RATE_LIMIT_MAX_BACKOFF_MS = 15000;
 
   const QuestStatus = {
     QUEUED: "QUEUED",
@@ -48,6 +56,7 @@
     status: "idle", // idle | running | paused | stopped
     controller: null,
     listenerAttached: false,
+    runId: 0, // monotonically increasing - identifies the "current" run
   });
 
   if (state.status === "running") {
@@ -69,11 +78,37 @@
     return;
   }
 
+  // Defense in depth: if a previous run's controller is somehow still
+  // hanging around (e.g. this script got re-injected while an earlier
+  // run's workers hadn't fully settled yet), forcibly abort it *before*
+  // replacing it with the new one. Otherwise those zombie workers would
+  // keep holding a reference to the old controller forever, Stop (or this
+  // new run) would never be able to reach them again, and they'd keep
+  // firing requests - and 429 retries - in the background indefinitely.
+  if (state.controller) {
+    state.controller.stopped = true;
+    try {
+      state.controller.abortController?.abort();
+    } catch (error) {
+      /* noop */
+    }
+  }
+
+  state.runId = (state.runId || 0) + 1;
+  const abortController = new AbortController();
+  const controller = {
+    runId: state.runId,
+    paused: false,
+    stopped: false,
+    abortController,
+    signal: abortController.signal,
+  };
+
   state.status = "running";
-  state.controller = { paused: false, stopped: false };
+  state.controller = controller;
   attachControlListener();
 
-  waitForWebpack(runQuestCode);
+  waitForWebpack((webpackRequire) => runQuestCode(webpackRequire, controller));
 
   // ---------------------------------------------------------------------
   // Control channel (Pause / Resume / Stop coming from quest-home.js)
@@ -106,6 +141,11 @@
         sendRunState("running");
       } else if (action === "STOP") {
         state.controller.stopped = true;
+        try {
+          state.controller.abortController?.abort();
+        } catch (error) {
+          /* noop */
+        }
         state.status = "stopped";
         log("info", "System", "Stop requested by user.");
         sendRunState("stopped");
@@ -135,7 +175,19 @@
     sendUpdate("RUN_STATE", { state: runState });
   }
 
-  function notifyUI(quest, progress, target, completed, status) {
+  // True while `controller` still belongs to the run that is currently
+  // registered as "the" active one for this page, i.e. it hasn't been
+  // superseded by a newer run. Used to drop stale UI updates/completions
+  // coming from a run that's already been replaced, without also
+  // silencing the final "Stopped" update a run emits for itself the
+  // moment it's told to stop (that run's controller is still
+  // `state.controller` at that point, it's just also `stopped`).
+  function isRunActive(controller) {
+    return !!controller && state.controller === controller;
+  }
+
+  function notifyUI(controller, quest, progress, target, completed, status) {
+    if (!isRunActive(controller)) return;
     sendUpdate("QUEST_UPDATE", {
       id: quest.id,
       name: quest.config.messages.questName,
@@ -146,7 +198,25 @@
     });
   }
 
-  function finishRun(finalState) {
+  function finishRun(finalState, controller) {
+    // A stale/zombie run (one that's already been superseded by a newer
+    // run) must never flip the shared state back to idle out from under
+    // the run that replaced it - only the run that's still actually
+    // registered as the active one is allowed to finish it. This is what
+    // stops a quest that finishes/stops early from prematurely flipping
+    // the "Start All" button back while other quests/workers (in this run
+    // or, worse, a leftover one) are still genuinely running.
+    if (controller && !isRunActive(controller)) return;
+
+    if (controller) {
+      controller.stopped = true;
+      try {
+        controller.abortController?.abort();
+      } catch (error) {
+        /* noop */
+      }
+    }
+
     state.status = "idle";
     state.controller = null;
     sendRunState(finalState);
@@ -196,22 +266,50 @@
     return backgroundTimer;
   }
 
-  function delay(ms) {
-    const worker = getBackgroundTimer();
-    if (!worker) return new Promise((resolve) => setTimeout(resolve, ms));
+  // `signal`, when provided, lets a Stop (or a new run superseding this
+  // one) wake the wait up immediately instead of letting it run its full
+  // course - this is what keeps Stop from leaving timers/retries lingering
+  // in the background for up to tens of seconds (e.g. HEARTBEAT_STEP_DELAY).
+  function delay(ms, signal) {
+    if (signal?.aborted) return Promise.resolve();
 
     return new Promise((resolve) => {
+      let settled = false;
+      let cancelTimer = () => {};
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", finish);
+        cancelTimer();
+        resolve();
+      };
+
+      signal?.addEventListener("abort", finish, { once: true });
+
+      const worker = getBackgroundTimer();
+      if (!worker) {
+        const timeoutId = setTimeout(finish, ms);
+        cancelTimer = () => clearTimeout(timeoutId);
+        return;
+      }
+
       const id = timerSeq++;
-      pendingTimers.set(id, resolve);
+      pendingTimers.set(id, finish);
       worker.postMessage({ id, delay: ms });
 
       // Safety net: if the worker never answers for any reason, don't hang forever.
-      setTimeout(() => {
+      const safetyId = setTimeout(() => {
         if (pendingTimers.has(id)) {
           pendingTimers.delete(id);
-          resolve();
+          finish();
         }
       }, ms + 5000);
+
+      cancelTimer = () => {
+        pendingTimers.delete(id);
+        clearTimeout(safetyId);
+      };
     });
   }
 
@@ -229,28 +327,75 @@
     return !status || status >= 500;
   }
 
+  // Discord's REST responses put `retry_after` in fractional seconds (e.g.
+  // 0.3, 2.5, 5) inside the JSON body; some paths instead surface it via a
+  // `Retry-After` header, which is occasionally already in whole
+  // milliseconds. There's no explicit unit flag on the value, so we use a
+  // simple heuristic: Discord never actually asks quest endpoints to wait
+  // more than ~100 real seconds, so anything larger than that is treated
+  // as already being milliseconds instead of being (wrongly) multiplied
+  // into a multi-hour wait.
   function getRetryAfterMs(error) {
-    const retryAfterSeconds = error?.body?.retry_after ?? error?.retry_after;
-    return typeof retryAfterSeconds === "number"
-      ? Math.ceil(retryAfterSeconds * 1000)
-      : null;
+    const raw =
+      error?.body?.retry_after ??
+      error?.retry_after ??
+      error?.response?.headers?.get?.("retry-after");
+
+    const value = typeof raw === "string" ? Number(raw) : raw;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+      return null;
+
+    return Math.ceil(value > 100 ? value : value * 1000);
   }
 
-  async function apiPostWithRetry(api, url, body, questName) {
+  // Computes how long to wait before the next retry. For 429s we never
+  // trust the server's `retry_after` blindly - we take whichever is
+  // larger between it and an exponentially growing floor (seeded by
+  // RATE_LIMIT_MIN_BACKOFF_MS), capped at RATE_LIMIT_MAX_BACKOFF_MS, plus a
+  // little jitter so concurrent workers don't all wake up and re-fire in
+  // the same instant.
+  function computeBackoffMs(error, attempt, rateLimited) {
+    const jitter = Math.random() * 500;
+
+    if (rateLimited) {
+      const serverRetryAfter = getRetryAfterMs(error) ?? 0;
+      const exponentialFloor = Math.min(
+        RATE_LIMIT_MAX_BACKOFF_MS,
+        RATE_LIMIT_MIN_BACKOFF_MS * 2 ** attempt,
+      );
+      return Math.min(
+        RATE_LIMIT_MAX_BACKOFF_MS,
+        Math.max(serverRetryAfter, exponentialFloor) + jitter,
+      );
+    }
+
+    return Math.min(30000, 1000 * 2 ** attempt) + jitter;
+  }
+
+  function createAbortError() {
+    const error = new Error("Run stopped/superseded - aborting request.");
+    error.aborted = true;
+    return error;
+  }
+
+  async function apiPostWithRetry(api, url, body, questName, controller) {
     let attempt = 0;
 
     while (true) {
+      // Never send a request - initial or retry - once this run has been
+      // stopped by the user or superseded by a newer run.
+      if (controller?.stopped) throw createAbortError();
+
       try {
         return await api.post({ url, body });
       } catch (error) {
+        if (controller?.stopped) throw createAbortError();
+
         const rateLimited = isRateLimitError(error);
         const transient = isTransientError(error);
 
         if ((rateLimited || transient) && attempt < MAX_RETRY_ATTEMPTS) {
-          const retryAfter = getRetryAfterMs(error);
-          const backoffMs =
-            retryAfter ??
-            Math.min(30000, 1000 * 2 ** attempt) + Math.random() * 500;
+          const backoffMs = computeBackoffMs(error, attempt, rateLimited);
 
           log(
             "warn",
@@ -259,7 +404,11 @@
           );
 
           attempt++;
-          await delay(backoffMs);
+          // Abortable wait - a Stop (or a new run superseding this one)
+          // wakes this up immediately instead of waiting out the full
+          // backoff before noticing.
+          await delay(backoffMs, controller?.signal);
+          if (controller?.stopped) throw createAbortError();
           continue;
         }
 
@@ -452,7 +601,7 @@
   // ---------------------------------------------------------------------
   // Per-quest step processors
   // ---------------------------------------------------------------------
-  async function processVideoStep(questState, api) {
+  async function processVideoStep(questState, api, controller) {
     const { quest, secondsNeeded, currentProgress, questName } = questState;
     const speed = 1;
     const nextTime = Math.min(
@@ -466,10 +615,12 @@
         `/quests/${quest.id}/video-progress`,
         { timestamp: nextTime },
         questName,
+        controller,
       );
       questState.errorCount = 0;
       questState.currentProgress = nextTime;
       notifyUI(
+        controller,
         quest,
         Math.floor(questState.currentProgress),
         secondsNeeded,
@@ -483,6 +634,7 @@
       ) {
         questState.completed = true;
         notifyUI(
+          controller,
           quest,
           secondsNeeded,
           secondsNeeded,
@@ -495,9 +647,18 @@
           `/quests/${quest.id}/video-progress`,
           { timestamp: secondsNeeded },
           questName,
+          controller,
         );
       }
     } catch (error) {
+      // The run was stopped (or superseded by a newer one) while this
+      // request/retry was in flight - bail out silently. The quest loop's
+      // own `controller.stopped` check is what actually transitions the
+      // UI to "Stopped"; counting this as a failure (or re-emitting a
+      // progress status here) would both be wrong and could race with
+      // that transition.
+      if (error?.aborted) return;
+
       questState.errorCount++;
       log(
         "error",
@@ -514,6 +675,7 @@
           `Giving up after ${MAX_ERROR_RETRIES} consecutive failures - skipped.`,
         );
         notifyUI(
+          controller,
           quest,
           Math.floor(questState.currentProgress),
           secondsNeeded,
@@ -522,6 +684,7 @@
         );
       } else {
         notifyUI(
+          controller,
           quest,
           Math.floor(questState.currentProgress),
           secondsNeeded,
@@ -532,7 +695,7 @@
     }
   }
 
-  async function processHeartbeatStep(questState, stores) {
+  async function processHeartbeatStep(questState, stores, controller) {
     const { api } = stores;
     const { quest, taskType, secondsNeeded, questName } = questState;
 
@@ -545,6 +708,7 @@
         `/quests/${quest.id}/heartbeat`,
         { stream_key: streamKey, terminal: false },
         questName,
+        controller,
       );
       questState.errorCount = 0;
 
@@ -558,6 +722,7 @@
 
       const isComplete = questState.currentProgress >= secondsNeeded;
       notifyUI(
+        controller,
         quest,
         Math.floor(questState.currentProgress),
         secondsNeeded,
@@ -571,6 +736,7 @@
           `/quests/${quest.id}/heartbeat`,
           { stream_key: streamKey, terminal: true },
           questName,
+          controller,
         );
         questState.completed = true;
         log("info", questName, "Completed");
@@ -586,6 +752,7 @@
           `No progress after ${MAX_STALL_HEARTBEATS} heartbeats - skipped (likely needs another user in the voice channel).`,
         );
         notifyUI(
+          controller,
           quest,
           Math.floor(questState.currentProgress),
           secondsNeeded,
@@ -594,6 +761,11 @@
         );
       }
     } catch (error) {
+      // See the matching comment in processVideoStep() - the run was
+      // stopped/superseded mid-request, so just exit quietly and let the
+      // quest loop's own stop check handle the UI transition.
+      if (error?.aborted) return;
+
       questState.errorCount++;
       log("error", questName, `Heartbeat failed: ${error?.message ?? error}`);
 
@@ -606,6 +778,7 @@
           `Giving up after ${MAX_ERROR_RETRIES} consecutive failures - skipped.`,
         );
         notifyUI(
+          controller,
           quest,
           Math.floor(questState.currentProgress),
           secondsNeeded,
@@ -614,6 +787,7 @@
         );
       } else {
         notifyUI(
+          controller,
           quest,
           Math.floor(questState.currentProgress),
           secondsNeeded,
@@ -643,6 +817,7 @@
           "Skipped - streaming quests need another user in the voice channel.",
         );
         notifyUI(
+          controller,
           questState.quest,
           Math.floor(questState.currentProgress),
           questState.secondsNeeded,
@@ -655,6 +830,7 @@
 
     log("info", questName, "Starting");
     notifyUI(
+      controller,
       questState.quest,
       Math.floor(questState.currentProgress),
       questState.secondsNeeded,
@@ -666,6 +842,7 @@
       if (controller.stopped) {
         log("warn", questName, "Stopped before completion.");
         notifyUI(
+          controller,
           questState.quest,
           Math.floor(questState.currentProgress),
           questState.secondsNeeded,
@@ -676,20 +853,26 @@
       }
 
       if (controller.paused) {
-        await delay(500);
+        await delay(500, controller.signal);
         continue;
       }
 
       const isVideo = (questState.taskType ?? "").startsWith("WATCH_VIDEO");
 
       if (isVideo) {
-        await processVideoStep(questState, stores.api);
+        await processVideoStep(questState, stores.api, controller);
         if (!questState.completed)
-          await delay(VIDEO_STEP_DELAY + Math.random() * 500);
+          await delay(
+            VIDEO_STEP_DELAY + Math.random() * 500,
+            controller.signal,
+          );
       } else {
-        await processHeartbeatStep(questState, stores);
+        await processHeartbeatStep(questState, stores, controller);
         if (!questState.completed)
-          await delay(HEARTBEAT_STEP_DELAY + Math.random() * 2000);
+          await delay(
+            HEARTBEAT_STEP_DELAY + Math.random() * 2000,
+            controller.signal,
+          );
       }
     }
   }
@@ -724,7 +907,8 @@
       // worker's first request in the exact same millisecond - Discord's
       // own 429 retry_after backoff (handled in apiPostWithRetry) still
       // covers us if we ever do get rate limited.
-      if (i > 0) await delay(WORKER_STAGGER_MS + Math.random() * 150);
+      if (i > 0)
+        await delay(WORKER_STAGGER_MS + Math.random() * 150, controller.signal);
       workers.push(worker());
     }
     await Promise.allSettled(workers);
@@ -829,7 +1013,7 @@
   // ---------------------------------------------------------------------
   // Entry point
   // ---------------------------------------------------------------------
-  async function runQuestCode(webpackRequire) {
+  async function runQuestCode(webpackRequire, controller) {
     try {
       const version = window.__QUEST_VERSION || "unknown";
       if ("__QUEST_VERSION" in window) {
@@ -848,14 +1032,14 @@
           "System",
           "Could not locate required Discord internals. Try refreshing the page.",
         );
-        finishRun("stopped");
+        finishRun("stopped", controller);
         return;
       }
 
       const activeQuests = getActiveQuests(stores.QuestsStore);
       if (activeQuests.length === 0) {
         log("info", "System", "You don't have any uncompleted active quests!");
-        finishRun("completed");
+        finishRun("completed", controller);
         return;
       }
 
@@ -875,7 +1059,14 @@
           s.questName ?? "Unknown quest",
           "Skipped - unrecognized/missing task type on this quest.",
         );
-        notifyUI(s.quest, 0, s.secondsNeeded, false, QuestStatus.SKIPPED);
+        notifyUI(
+          controller,
+          s.quest,
+          0,
+          s.secondsNeeded,
+          false,
+          QuestStatus.SKIPPED,
+        );
         return false;
       });
 
@@ -885,9 +1076,15 @@
           "System",
           "No quests with a supported task type were found!",
         );
-        finishRun("completed");
+        finishRun("completed", controller);
         return;
       }
+
+      // Bail out quietly if a newer run has already taken over while we
+      // were still discovering quests above (e.g. Stop+Start fired in very
+      // quick succession) - this run is no longer the active one, so it
+      // must never touch shared state or emit UI updates from here on.
+      if (!isRunActive(controller)) return;
 
       sendUpdate(
         "QUEST_LIST",
@@ -909,18 +1106,22 @@
           concurrency === Infinity ? "unlimited" : concurrency
         } running in parallel in total (video quests get priority over game/stream quests for the shared slots).`,
       );
-      await runQuestQueues(questStates, stores, state.controller, concurrency);
+      // runQuestQueues() internally Promise.allSettled()s every worker in
+      // both pools (video + game/stream), so this await only resolves once
+      // ALL of them have genuinely finished/stopped - there is no path that
+      // lets a single quest finishing/stopping early resolve this early.
+      await runQuestQueues(questStates, stores, controller, concurrency);
 
-      if (state.controller?.stopped) {
+      if (controller.stopped) {
         log("info", "System", "Run stopped by user.");
-        finishRun("stopped");
+        finishRun("stopped", controller);
       } else {
         log("info", "System", "All quests processed.");
-        finishRun("completed");
+        finishRun("completed", controller);
       }
     } catch (error) {
       log("error", "System", `Unexpected error: ${error?.message ?? error}`);
-      finishRun("stopped");
+      finishRun("stopped", controller);
     }
   }
 })();
