@@ -86,8 +86,9 @@ async function injectQuestCode(tabId, concurrency) {
     target: { tabId },
     func: (version, concurrency) => {
       window.__QUEST_VERSION = version;
-      // Read by quest-code.js's resolveConcurrency() - a number caps
-      // parallel quests (per queue), "all" means uncapped.
+      // Read by quest-code.js's resolveConcurrency() - a number caps the
+      // total parallel quests (shared across the video and game/stream
+      // pools), "all" means uncapped.
       window.__QUEST_CONCURRENCY = concurrency;
     },
     args: [manifest.version, concurrency ?? null],

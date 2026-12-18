@@ -6,8 +6,9 @@
   let runState = "idle"; // idle | starting | running | paused | stopped
   const questStateCache = new Map();
 
-  const DEFAULT_CONCURRENCY = 6; // keep in sync with quest-code.js's DEFAULT_CONCURRENCY
-  const CONCURRENCY_OPTIONS = ["3", "5", "6", "8", "all"];
+  const DEFAULT_CONCURRENCY = 3; // keep in sync with quest-code.js's DEFAULT_CONCURRENCY
+  const MIN_CONCURRENCY = 1;
+  const MAX_CONCURRENCY = 20;
   let selectedConcurrency = DEFAULT_CONCURRENCY;
 
   let elements = null; // populated once the button exists
@@ -131,14 +132,15 @@
       color: #ccc;
       white-space: nowrap;
     `,
-    concurrencySelect: `
+    concurrencyInput: `
       background: #1a1a1a;
       color: #eee;
       border: 1px solid #333;
       border-radius: 4px;
       font-size: 12px;
       padding: 3px 6px;
-      cursor: pointer;
+      width: 50px;
+      text-align: center;
     `,
   };
 
@@ -173,8 +175,20 @@
   }
 
   // -----------------------------------------------------------------
-  // Concurrency setting (how many quests run in parallel, per queue)
+  // Concurrency setting (how many quests run in parallel, in total)
   // -----------------------------------------------------------------
+  function isValidConcurrency(value) {
+    const parsed = Number(value);
+    return (
+      value !== undefined &&
+      value !== null &&
+      value !== "" &&
+      Number.isInteger(parsed) &&
+      parsed >= MIN_CONCURRENCY &&
+      parsed <= MAX_CONCURRENCY
+    );
+  }
+
   function loadConcurrencySetting(callback) {
     if (
       typeof chrome === "undefined" ||
@@ -187,15 +201,21 @@
 
     chrome.storage.local.get(["questConcurrency"], (result) => {
       const saved = result && result.questConcurrency;
-      if (saved !== undefined && saved !== null && saved !== "") {
-        selectedConcurrency = saved;
-      }
+      selectedConcurrency = isValidConcurrency(saved)
+        ? Number(saved)
+        : DEFAULT_CONCURRENCY;
       if (callback) callback();
     });
   }
 
+  // Validates the user-entered value, falling back to DEFAULT_CONCURRENCY
+  // when it's empty/invalid, persists the resolved value, and returns it so
+  // the caller can reflect the (possibly corrected) number back into the
+  // input field.
   function setSelectedConcurrency(rawValue) {
-    selectedConcurrency = rawValue === "all" ? "all" : Number(rawValue);
+    selectedConcurrency = isValidConcurrency(rawValue)
+      ? Number(rawValue)
+      : DEFAULT_CONCURRENCY;
 
     if (
       typeof chrome !== "undefined" &&
@@ -206,6 +226,7 @@
     }
 
     uiLog(`Parallel quest limit set to ${selectedConcurrency}.`);
+    return selectedConcurrency;
   }
 
   function createQuestButton() {
@@ -426,11 +447,11 @@
         break;
     }
 
-    const concurrencySelect = document.getElementById(
-      "DiscordQuestConcurrencySelect",
+    const concurrencyInput = document.getElementById(
+      "DiscordQuestConcurrencyInput",
     );
-    if (concurrencySelect) {
-      concurrencySelect.disabled =
+    if (concurrencyInput) {
+      concurrencyInput.disabled =
         runState === "running" ||
         runState === "starting" ||
         runState === "paused";
@@ -452,35 +473,38 @@
 
     const concurrencyLabel = document.createElement("label");
     concurrencyLabel.textContent = "Parallel quests";
-    concurrencyLabel.setAttribute("for", "DiscordQuestConcurrencySelect");
+    concurrencyLabel.setAttribute("for", "DiscordQuestConcurrencyInput");
     concurrencyLabel.style.cssText = STYLES.concurrencyLabel;
 
-    const concurrencySelect = document.createElement("select");
-    concurrencySelect.id = "DiscordQuestConcurrencySelect";
-    concurrencySelect.style.cssText = STYLES.concurrencySelect;
-    concurrencySelect.setAttribute(
+    const concurrencyInput = document.createElement("input");
+    concurrencyInput.type = "number";
+    concurrencyInput.id = "DiscordQuestConcurrencyInput";
+    concurrencyInput.min = String(MIN_CONCURRENCY);
+    concurrencyInput.max = String(MAX_CONCURRENCY);
+    concurrencyInput.step = "1";
+    concurrencyInput.style.cssText = STYLES.concurrencyInput;
+    concurrencyInput.setAttribute(
       "aria-label",
-      "Maximum number of quests to run in parallel",
+      `Maximum number of quests to run in parallel (${MIN_CONCURRENCY}-${MAX_CONCURRENCY})`,
     );
-    CONCURRENCY_OPTIONS.forEach((value) => {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = value === "all" ? "All" : value;
-      concurrencySelect.appendChild(option);
-    });
-    concurrencySelect.value = String(selectedConcurrency);
-    concurrencySelect.disabled =
+    concurrencyInput.value = String(selectedConcurrency);
+    concurrencyInput.disabled =
       runState === "running" ||
       runState === "starting" ||
       runState === "paused";
-    concurrencySelect.addEventListener("click", (e) => e.stopPropagation());
-    concurrencySelect.addEventListener("change", (e) => {
+    concurrencyInput.addEventListener("click", (e) => e.stopPropagation());
+    concurrencyInput.addEventListener("keydown", (e) => e.stopPropagation());
+    concurrencyInput.addEventListener("change", (e) => {
       e.stopPropagation();
-      setSelectedConcurrency(concurrencySelect.value);
+      // setSelectedConcurrency() validates/falls back and returns the
+      // resolved value - reflect it back into the field so an empty or
+      // out-of-range entry visibly snaps back to a safe number.
+      const resolved = setSelectedConcurrency(concurrencyInput.value);
+      concurrencyInput.value = String(resolved);
     });
 
     concurrencyRow.appendChild(concurrencyLabel);
-    concurrencyRow.appendChild(concurrencySelect);
+    concurrencyRow.appendChild(concurrencyInput);
     panel.appendChild(concurrencyRow);
 
     const questListContainer = document.createElement("div");

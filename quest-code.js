@@ -2,7 +2,7 @@
   "use strict";
 
   const LOG_PREFIX = "[Discord Auto Quest]";
-  const DEFAULT_CONCURRENCY = 6; // run up to N quests in parallel per queue unless the UI overrides it
+  const DEFAULT_CONCURRENCY = 3; // run up to N quests in parallel in total unless the UI overrides it
   const WORKER_STAGGER_MS = 350; // tiny gap between launching workers so we don't burst-fire requests
   const MAX_RETRY_ATTEMPTS = 5; // exponential backoff attempts for 429 / transient errors
   const MAX_STALL_HEARTBEATS = 5; // consecutive no-progress heartbeats before we give up on a quest
@@ -736,6 +736,20 @@
   // independent worker pool instead of sharing one queue/cursor, so a
   // handful of long game quests can no longer starve video quests that
   // would otherwise finish in a fraction of the time.
+  //
+  // concurrency is a single, shared budget across BOTH pools, not a
+  // per-pool limit. Previously each pool got the full value (e.g. picking
+  // 6 spun up 6 video workers AND 6 game/stream workers, up to 12
+  // simultaneous requests), which is exactly what triggered Discord 429
+  // storms. Video quests fire a request roughly once a second and finish
+  // quickly, so they get first claim on any budget left over after both
+  // pools get their guaranteed minimum; game/stream quests only send a
+  // heartbeat every ~20s, so they need far fewer workers. Every pool that
+  // actually has quests queued still gets at least one worker so it is
+  // never left completely starved - the only time this can push the
+  // total slightly above the user's configured number is a concurrency
+  // of 1 with both pools active, where 2 workers (1 each) is the minimum
+  // possible without abandoning one of them outright.
   async function runQuestQueues(questStates, stores, controller, concurrency) {
     const videoStates = questStates.filter((s) =>
       (s.taskType ?? "").startsWith("WATCH_VIDEO"),
@@ -744,10 +758,52 @@
       (s) => s.taskType && !s.taskType.startsWith("WATCH_VIDEO"),
     );
 
+    const { videoConcurrency, otherConcurrency } = splitConcurrency(
+      concurrency,
+      videoStates.length,
+      otherStates.length,
+    );
+
     await Promise.allSettled([
-      runQuestQueue(videoStates, stores, controller, concurrency),
-      runQuestQueue(otherStates, stores, controller, concurrency),
+      runQuestQueue(videoStates, stores, controller, videoConcurrency),
+      runQuestQueue(otherStates, stores, controller, otherConcurrency),
     ]);
+  }
+
+  // Divides a single concurrency budget between the video and game/stream
+  // pools - see the comment on runQuestQueues() above for why this can't
+  // simply hand the full value to each pool.
+  function splitConcurrency(concurrency, videoCount, otherCount) {
+    const videoHasQuests = videoCount > 0;
+    const otherHasQuests = otherCount > 0;
+
+    if (!Number.isFinite(concurrency)) {
+      // No cap - each pool is bounded only by its own queue length.
+      return { videoConcurrency: videoCount, otherConcurrency: otherCount };
+    }
+
+    const activePools = (videoHasQuests ? 1 : 0) + (otherHasQuests ? 1 : 0);
+    let videoConcurrency = videoHasQuests ? 1 : 0;
+    let otherConcurrency = otherHasQuests ? 1 : 0;
+
+    // Never dip below one worker per active pool - exceeding the user's
+    // configured number here (only possible at concurrency 1 with both
+    // pools active) is preferable to silently never running an entire
+    // pool of quests.
+    let budget = Math.max(concurrency, activePools) - activePools;
+
+    if (budget > 0 && videoHasQuests) {
+      const extra = Math.min(budget, videoCount - videoConcurrency);
+      videoConcurrency += extra;
+      budget -= extra;
+    }
+    if (budget > 0 && otherHasQuests) {
+      const extra = Math.min(budget, otherCount - otherConcurrency);
+      otherConcurrency += extra;
+      budget -= extra;
+    }
+
+    return { videoConcurrency, otherConcurrency };
   }
 
   // Reads the concurrency the UI asked for (set on window.__QUEST_CONCURRENCY
@@ -851,7 +907,7 @@
         "System",
         `Running ${questStates.length} quest(s) with up to ${
           concurrency === Infinity ? "unlimited" : concurrency
-        } in parallel per queue (video quests run in their own pool alongside game/stream quests).`,
+        } running in parallel in total (video quests get priority over game/stream quests for the shared slots).`,
       );
       await runQuestQueues(questStates, stores, state.controller, concurrency);
 
